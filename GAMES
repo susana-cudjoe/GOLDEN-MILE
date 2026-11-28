@@ -1,0 +1,1064 @@
+"""
+Golden Mile - Weekend Lab (Python, Level 200)
+Name: | Index No:
+"""
+
+import random
+import os
+import math
+import struct
+import tempfile
+import wave
+import tkinter as tk
+from tkinter import simpledialog
+import winsound
+
+CELL = 40              # size of one square in pixels
+LANES = 3              # three broad, easy-to-read lanes
+ROWS = 15              # squares down the road
+WIDTH = 900             # wide view for a cinematic perspective road
+HEIGHT = 640            # tall view for the skyline and rider cockpit
+HORIZON = 310
+PLAYER_Y = HEIGHT - 75
+PLAYER_ROW = ROWS - 1  # the okada always rides on the bottom row
+START_SPEED = 220      # milliseconds between ticks (smaller = faster)
+SPAWN_EVERY = 6        # keep traffic lively without filling every wave
+START_LIVES = 3
+HIGH_SCORE_FILE = "golden_mile_highscore_v3.txt"
+LEADERBOARD_FILE = "golden_mile_leaderboard_v3.txt"
+MUSIC_FILE = os.path.join(tempfile.gettempdir(), "golden_mile_theme.wav")
+
+CAR_COLOURS = ["#fbc02d", "#e53935", "#1e88e5", "#8e24aa", "#fb8c00", "#00897b", "#f5f5f5", "#6d4c41", "#d81b60"]
+KEYS = {"left": -1, "a": -1, "right": 1, "d": 1}
+
+
+# ---------------- Logic functions (no GUI code here) ----------------
+
+def move_down(items):
+    """Return a new list with every (lane, row) moved one row down."""
+    return [(lane, row + 1) for lane, row in items]
+
+
+def on_road(items):
+    """Keep only the items that are still on the road."""
+    return [(lane, row) for lane, row in items if row < ROWS]
+
+
+def clamp_lane(lane):
+    """Keep a lane number between 0 and LANES - 1."""
+    return max(0, min(LANES - 1, lane))
+
+
+def spawn_cars(count):
+    """Return `count` new cars in different random lanes on row 0."""
+    lanes = random.sample(range(LANES), count)
+    return [(lane, 0) for lane in lanes]
+
+
+def cars_per_spawn(level):
+    """Keep early traffic light and add a second car wave from level 5."""
+    if level >= 4:
+        return min(2, LANES - 1)
+    return 1
+
+def level_for(score):
+    """Level goes up every 10 points."""
+    return score // 10 + 1
+
+
+def speed_for(level):
+    """Each level gets 10 ms faster, with a gentler 110 ms minimum."""
+    return max(110, START_SPEED - (level - 1) * 10)
+
+
+def load_high_score():
+    """Read the saved high score, or 0 if there is none yet."""
+    try:
+        with open(HIGH_SCORE_FILE, "r") as file:
+            return int(file.read().strip())
+    except (FileNotFoundError, ValueError):
+        return 0
+
+
+def save_high_score(score):
+    """Write the new high score to the file."""
+    with open(HIGH_SCORE_FILE, "w") as file:
+        file.write(str(score))
+
+
+def load_leaderboard():
+    """Read and return the five best saved name and score pairs."""
+    entries = []
+    try:
+        with open(LEADERBOARD_FILE, "r", encoding="utf-8") as file:
+            for line in file:
+                try:
+                    name, points = line.rstrip("\n").rsplit("|", 1)
+                    entries.append((name, int(points)))
+                except ValueError:
+                    continue
+    except FileNotFoundError:
+        pass
+    return sorted(entries, key=lambda entry: entry[1], reverse=True)[:5]
+
+
+def save_leaderboard(entries):
+    """Save only the five highest scores."""
+    with open(LEADERBOARD_FILE, "w", encoding="utf-8") as file:
+        for name, points in entries[:5]:
+            file.write(f"{name.replace('|', ' ')}|{points}\n")
+
+
+# ---------------- Game state ----------------
+
+player_lane = LANES // 2
+player2_lane = LANES - 1
+player_count = 1
+menu_open = True
+pause_menu_open = False
+cars = []
+coins = []
+hazards = []
+score = 0
+level = 1
+lives = [START_LIVES, START_LIVES]
+tick = 0
+high_score = load_high_score()
+running = False
+paused = False
+loop_id = None
+# Challenge: Safe after a crash
+invincible = False
+music_enabled = True
+nitro_active = False
+nitro_used = False
+nitro_timer_id = None
+
+
+# ---------------- GUI event handlers ----------------
+
+def road_y(row):
+    """Map a distant traffic row onto the perspective road."""
+    progress = (row + 1) / (ROWS + 1)
+    return round(HORIZON + (PLAYER_Y - HORIZON) * (progress ** 1.28))
+
+
+def road_half_width(y):
+    progress = max(0.0, min(1.0, (y - HORIZON) / (HEIGHT - HORIZON)))
+    return 14 + 365 * (progress ** 1.08)
+
+
+def lane_x(lane, row=PLAYER_ROW):
+    """Project a traffic lane onto the road at the selected row."""
+    y = road_y(row)
+    return round(WIDTH / 2 + ((lane + 0.5) / LANES - 0.5) * 2 * road_half_width(y))
+
+
+def draw_road():
+    """Paint a sunset-to-evening city boulevard in a fresh racing style."""
+    canvas.delete("road")
+    canvas.configure(bg="#17263b")
+
+    # A smooth sunset gradient leaves the skyline easy to read.
+    sky_colours = ("#17263b", "#283b53", "#615260", "#a66d62", "#efaa70")
+    sky_height = HORIZON + 41
+    bands = 96
+    for band in range(bands):
+        amount = band / max(1, bands - 1) * (len(sky_colours) - 1)
+        colour_index = min(int(amount), len(sky_colours) - 2)
+        blend = amount - colour_index
+        first = sky_colours[colour_index]
+        second = sky_colours[colour_index + 1]
+        channels = [
+            round(int(first[pos:pos + 2], 16) * (1 - blend) +
+                  int(second[pos:pos + 2], 16) * blend)
+            for pos in (1, 3, 5)
+        ]
+        colour = "#" + "".join(f"{channel:02x}" for channel in channels)
+        y0 = band * sky_height / bands
+        y1 = (band + 1) * sky_height / bands + 1
+        canvas.create_rectangle(0, y0, WIDTH, y1, fill=colour, outline="", tags="road")
+    canvas.create_oval(700, 154, 792, 246, fill="#ffd48a", outline="#ffe5ad", width=2, tags="road")
+    canvas.create_oval(714, 168, 778, 232, fill="#ffe1a7", outline="", tags="road")
+    # Distinct city silhouette with small lit windows and occasional rooftop signs.
+    skyline_base = HORIZON + 41
+    x = 0
+    index = 0
+    while x < WIDTH:
+        building_w = 42 + (index * 23 % 43)
+        building_h = 46 + (index * 37 % 48)
+        top = skyline_base - building_h
+        colour = ("#182942", "#213650", "#1b3049", "#263951")[index % 4]
+        canvas.create_rectangle(x, top, x + building_w, skyline_base,
+                                fill=colour, outline="#46566b", width=1, tags="road")
+        for wy in range(round(top + 8), round(skyline_base - 5), 13):
+            for wx in range(x + 6, x + building_w - 4, 12):
+                light = "#f5ca7a" if (wx + wy + index) % 3 else "#79c9d4"
+                canvas.create_rectangle(wx, wy, wx + 4, wy + 6,
+                                        fill=light, outline="", tags="road")
+        if index % 6 == 2:
+            canvas.create_rectangle(x + building_w // 2 - 8, top - 12,
+                                    x + building_w // 2 + 8, top,
+                                    fill="#d99448", outline="", tags="road")
+        x += building_w + 5
+        index += 1
+
+    # Green verges sit between the avenue and the city blocks.
+    canvas.create_rectangle(0, skyline_base, WIDTH, HEIGHT,
+                            fill="#28604f", outline="", tags="road")
+    horizon_left = WIDTH / 2 - road_half_width(HORIZON)
+    horizon_right = WIDTH / 2 + road_half_width(HORIZON)
+    bottom_left = WIDTH / 2 - road_half_width(HEIGHT)
+    bottom_right = WIDTH / 2 + road_half_width(HEIGHT)
+
+    # Broad concrete sidewalks border both sides of the road.
+    canvas.create_polygon(horizon_left - 70, HORIZON, horizon_right + 70, HORIZON,
+                          bottom_right + 78, HEIGHT, bottom_left - 78, HEIGHT,
+                          fill="#858b89", outline="", tags="road")
+    for side in (-1, 1):
+        inner_top = WIDTH / 2 + side * (road_half_width(HORIZON) + 5)
+        inner_bottom = WIDTH / 2 + side * (road_half_width(HEIGHT) + 5)
+        outer_top = WIDTH / 2 + side * (road_half_width(HORIZON) + 58)
+        outer_bottom = WIDTH / 2 + side * (road_half_width(HEIGHT) + 70)
+        canvas.create_polygon(inner_top, HORIZON, outer_top, HORIZON,
+                              outer_bottom, HEIGHT, inner_bottom, HEIGHT,
+                              fill="#b8b7ae", outline="", tags="road")
+        # Repeating cross joints and a fine inner curb make the pavement read as tiled.
+        for tile in range(1, 10):
+            progress = tile / 10
+            y = HORIZON + (progress ** 1.35) * (HEIGHT - HORIZON)
+            depth = (y - HORIZON) / (HEIGHT - HORIZON)
+            edge = WIDTH / 2 + side * road_half_width(y)
+            outer_edge = edge + side * (58 + 12 * depth)
+            inner_edge = edge + side * 5
+            canvas.create_line(inner_edge, y, outer_edge, y,
+                               fill="#999a94", width=max(1, round(1 + depth)), tags="road")
+        canvas.create_line(inner_top, HORIZON, inner_bottom, HEIGHT,
+                           fill="#777e7c", width=2, tags="road")
+        canvas.create_line(outer_top, HORIZON, outer_bottom, HEIGHT,
+                           fill="#777e7c", width=2, tags="road")
+
+    canvas.create_polygon(horizon_left, HORIZON, horizon_right, HORIZON,
+                          bottom_right, HEIGHT, bottom_left, HEIGHT,
+                          fill="#2b3442", outline="", tags="road")
+    # Continuous perspective lines run from the skyline down the road.
+    canvas.create_line(horizon_left, HORIZON, bottom_left, HEIGHT,
+                       fill="#f7f5ed", width=4, tags="road")
+    canvas.create_line(horizon_right, HORIZON, bottom_right, HEIGHT,
+                       fill="#f7f5ed", width=4, tags="road")
+    for divider in range(1, LANES):
+        fraction = divider / LANES
+        top_x = WIDTH / 2 + (fraction - 0.5) * 2 * road_half_width(HORIZON)
+        bottom_x = WIDTH / 2 + (fraction - 0.5) * 2 * road_half_width(HEIGHT)
+        line_colour = "#f0c95f" if divider == LANES // 2 else "#f4f4ee"
+        canvas.create_polygon(top_x - 1, HORIZON, top_x + 1, HORIZON,
+                              bottom_x + 4, HEIGHT, bottom_x - 4, HEIGHT,
+                              fill=line_colour, outline="", tags="road")
+    # Layered roadside trees use tapered trunks, branches and clustered leaves.
+    for side in (-1, 1):
+        for i in range(4):
+            y = 365 + i * 68
+            depth = (y - HORIZON) / (HEIGHT - HORIZON)
+            edge = WIDTH / 2 + side * road_half_width(y)
+            px = edge + side * (76 + 18 * depth)
+            scale = 0.42 + depth * 0.72
+            trunk_top = y - 48 * scale
+            canopy_y = trunk_top - 18 * scale
+            # Soft shadow, textured trunk, and visible branch forks.
+            canvas.create_oval(px - 16 * scale, y - 3 * scale,
+                               px + 16 * scale, y + 4 * scale,
+                               fill="#1d463d", outline="", tags="road")
+            canvas.create_polygon(px - 4 * scale, y, px - 2 * scale, trunk_top,
+                                  px + 3 * scale, trunk_top, px + 5 * scale, y,
+                                  fill="#78583c", outline="#b28a5d", width=1, tags="road")
+            for branch_side in (-1, 1):
+                canvas.create_line(px, canopy_y + 12 * scale,
+                                   px + branch_side * 15 * scale, canopy_y + 2 * scale,
+                                   fill="#795a3d", width=max(1, round(3 * scale)), tags="road")
+            # Overlapping foliage clusters give the crowns rounded depth.
+            for dx, dy, rx, ry, colour in (
+                (0, -18, 17, 17, "#245b3d"),
+                (-12, -9, 13, 14, "#2e7046"),
+                (12, -9, 13, 14, "#347d49"),
+                (-5, 1, 14, 12, "#3c8650"),
+                (9, 1, 12, 12, "#2e7044"),
+            ):
+                canvas.create_oval(px + (dx - rx) * scale, canopy_y + (dy - ry) * scale,
+                                   px + (dx + rx) * scale, canopy_y + (dy + ry) * scale,
+                                   fill=colour, outline="#4c9660", width=max(1, scale), tags="road")
+            # Small leaf highlights catch the evening light.
+            canvas.create_oval(px - 4 * scale, canopy_y - 15 * scale,
+                               px + 1 * scale, canopy_y - 10 * scale,
+                               fill="#8eb96c", outline="", tags="road")
+
+    # Small pedestrians move along the paved footpaths as the ride advances.
+    for side in (-1, 1):
+        for walker in range(3):
+            y = HORIZON + 105 + ((walker * 92 + tick * 1.7) % (HEIGHT - HORIZON - 125))
+            depth = (y - HORIZON) / (HEIGHT - HORIZON)
+            edge = WIDTH / 2 + side * road_half_width(y)
+            px = edge + side * (30 + 12 * depth)
+            scale = 0.42 + depth * 0.42
+            shirt = ("#e0a34f", "#d85c58", "#65b7a0")[walker]
+            canvas.create_oval(px - 7 * scale, y + 1 * scale,
+                               px + 7 * scale, y + 5 * scale,
+                               fill="#1f453d", outline="", tags="road")
+            canvas.create_oval(px - 4 * scale, y - 25 * scale,
+                               px + 4 * scale, y - 17 * scale,
+                               fill="#bd8658", outline="#e3b88e", width=1, tags="road")
+            canvas.create_oval(px - 4 * scale, y - 28 * scale,
+                               px + 4 * scale, y - 22 * scale,
+                               fill="#28232b", outline="", tags="road")
+            canvas.create_polygon(px - 5 * scale, y - 17 * scale,
+                                  px + 5 * scale, y - 17 * scale,
+                                  px + 6 * scale, y - 5 * scale,
+                                  px - 6 * scale, y - 5 * scale,
+                                  fill=shirt, outline="#f0d7aa", width=1, tags="road")
+            canvas.create_line(px - 3 * scale, y - 5 * scale,
+                               px - 5 * scale, y + 2 * scale,
+                               fill="#202a38", width=max(1, round(3 * scale)), tags="road")
+            canvas.create_line(px + 3 * scale, y - 5 * scale,
+                               px + 5 * scale, y + 2 * scale,
+                               fill="#202a38", width=max(1, round(3 * scale)), tags="road")
+            canvas.create_line(px - 4 * scale, y - 15 * scale,
+                               px - 9 * scale, y - 9 * scale,
+                               fill="#bd8658", width=max(1, round(2 * scale)), tags="road")
+            canvas.create_line(px + 4 * scale, y - 15 * scale,
+                               px + 9 * scale, y - 9 * scale,
+                               fill="#bd8658", width=max(1, round(2 * scale)), tags="road")
+
+def update_labels():
+    """Keep the score and red life counts in sync with the canvas HUD."""
+    score_label.config(text=f"Score: {score}   Level: {level}   Best: {high_score}")
+    lives_label.config(text=f"P1: {lives[0]}   P2: {lives[1]}")
+
+def award_points(points):
+    """Apply the nitro multiplier and reset nitro when a new level begins."""
+    global score, level, nitro_used
+    score += points * (2 if nitro_active else 1)
+    next_level = level_for(score)
+    if next_level > level:
+        level = next_level
+        nitro_used = False
+
+
+def game_tick_delay():
+    return max(45, speed_for(level) // 2) if nitro_active else speed_for(level)
+
+
+def use_nitro(event=None):
+    """Give a three-second speed and double-points boost once per level."""
+    global nitro_active, nitro_used, nitro_timer_id, loop_id
+    if not running or paused or nitro_used or nitro_active:
+        return
+    nitro_active = True
+    nitro_used = True
+    nitro_timer_id = root.after(3000, end_nitro)
+    if loop_id is not None:
+        root.after_cancel(loop_id)
+    loop_id = root.after(game_tick_delay(), game_loop)
+    update_labels()
+
+
+def end_nitro():
+    global nitro_active, nitro_timer_id, loop_id
+    nitro_active = False
+    nitro_timer_id = None
+    if running and not paused:
+        if loop_id is not None:
+            root.after_cancel(loop_id)
+        loop_id = root.after(game_tick_delay(), game_loop)
+    update_labels()
+
+
+def sound_horn(event=None):
+    if running and not paused:
+        winsound.Beep(520, 120)
+        winsound.Beep(420, 140)
+
+
+def spawn_road_hazard():
+    """Spawn one of several readable road hazards in a free lane."""
+    open_spaces = [
+        (lane, row)
+        for lane in range(LANES)
+        for row in range(2, PLAYER_ROW - 1)
+        if (lane, row) not in cars
+        and (lane, row) not in coins
+        and all((hazard[0], hazard[1]) != (lane, row) for hazard in hazards)
+        and (lane, row) != (player_lane, PLAYER_ROW)
+    ]
+    if open_spaces:
+        lane, row = random.choice(open_spaces)
+        kind = random.choice(("cone", "oil"))
+        hazards.append((lane, row, kind))
+
+def start_music():
+    """Create and play the original looping tune without extra files."""
+    if music_enabled:
+        if not os.path.exists(MUSIC_FILE):
+            create_music_file()
+        winsound.PlaySound(
+            MUSIC_FILE,
+            winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_LOOP
+        )
+
+
+def create_music_file():
+    """Build a short upbeat game tune in the temporary folder."""
+    sample_rate = 22050
+    bpm = 110
+    step_samples = round(sample_rate * 30 / bpm)
+    melody = [76, None, 79, 81, 83, None, 81, 79,
+              76, None, 79, 81, 83, None, 86, 83,
+              81, None, 79, 76, 79, None, 81, 79,
+              76, None, 71, 76, 79, None, 76, None]
+    bass_notes = [40, 36, 43, 38]
+    pcm = bytearray()
+
+    for sample_index in range(step_samples * len(melody)):
+        step = sample_index // step_samples
+        local_time = (sample_index % step_samples) / sample_rate
+        value = 0.0
+
+        note = melody[step]
+        if note is not None:
+            frequency = 440 * (2 ** ((note - 69) / 12))
+            phase = 2 * math.pi * frequency * local_time
+            envelope = min(1.0, local_time / 0.008) * math.exp(-local_time * 3.8)
+            value += 0.28 * envelope * (math.sin(phase) + 0.22 * math.sin(2 * phase))
+
+        if step % 2 == 0:
+            bass_time = (sample_index % (step_samples * 2)) / sample_rate
+            bass_frequency = 440 * (2 ** ((bass_notes[step // 8] - 69) / 12))
+            bass_wave = (2 / math.pi) * math.asin(
+                math.sin(2 * math.pi * bass_frequency * bass_time)
+            )
+            value += 0.22 * math.exp(-bass_time * 3) * bass_wave
+
+        if step % 8 in (0, 4):
+            value += 0.25 * math.exp(-local_time * 18) * math.sin(
+                2 * math.pi * (90 - 35 * local_time) * local_time
+            )
+        elif step % 8 == 6:
+            value += 0.06 * math.exp(-local_time * 24) * math.sin(
+                2 * math.pi * 170 * local_time * (1 + sample_index % 7)
+            )
+
+        value = max(-0.92, min(0.92, value))
+        pcm.extend(struct.pack("<h", round(value * 32767)))
+
+    with wave.open(MUSIC_FILE, "wb") as tune:
+        tune.setnchannels(1)
+        tune.setsampwidth(2)
+        tune.setframerate(sample_rate)
+        tune.writeframes(pcm)
+
+
+def stop_music():
+    winsound.PlaySound(None, 0)
+
+
+def toggle_music(event=None):
+    global music_enabled
+    music_enabled = not music_enabled
+    if running and not paused:
+        if music_enabled:
+            start_music()
+        else:
+            stop_music()
+
+
+def draw():
+    """Render the boulevard, traffic, mixed hazards, motorcycle and racing HUD."""
+    canvas.delete("piece", "message")
+    draw_road()
+
+    # Perspective-scaled rear views make traffic easy to recognize at every distance.
+    vehicle_styles = (
+        ("#e5e8e7", "#303f4c", "#afbbc0", "#a83f49"),  # silver sedan
+        ("#e8b94e", "#273a48", "#fff0b1", "#c43e43"),  # city taxi
+        ("#356e9e", "#1f394d", "#b8d1d8", "#b94147"),  # blue SUV
+        ("#68777e", "#253a47", "#d2e0df", "#c44046"),  # minibus
+    )
+    for lane, row in sorted(cars, key=lambda item: item[1]):
+        x, y = lane_x(lane, row), road_y(row)
+        depth = max(0.0, min(1.0, (y - HORIZON) / (PLAYER_Y - HORIZON)))
+        scale = 0.20 + depth * 0.78
+        vehicle_kind = (lane + tick - row) % len(vehicle_styles)
+        body_colour, glass_colour, trim_colour, lamp_colour = vehicle_styles[vehicle_kind]
+        width_factor = (1.0, 1.0, 1.08, 1.12)[vehicle_kind]
+        height_factor = (1.0, 1.0, 1.05, 1.12)[vehicle_kind]
+        body_w = 50 * scale * width_factor
+        body_h = 64 * scale * height_factor
+        top, bottom = y - body_h / 2, y + body_h / 2
+
+        # Ground shadow and rear tyres establish the car's scale on the road.
+        canvas.create_oval(x - body_w * 0.67, y + body_h * 0.27,
+                           x + body_w * 0.67, y + body_h * 0.61,
+                           fill="#17212a", outline="", tags="piece")
+        wheel_y = top + body_h * 0.58
+        for side in (-1, 1):
+            wheel_x = x + side * body_w * 0.46
+            canvas.create_oval(wheel_x - 4.5 * scale, wheel_y - 3 * scale,
+                               wheel_x + 4.5 * scale, wheel_y + body_h * 0.27,
+                               fill="#111820", outline="#53616a", width=max(1, scale), tags="piece")
+
+        # Sculpted body with a broad boot, shoulders and a low bumper.
+        canvas.create_polygon(x - body_w * 0.35, top,
+                              x + body_w * 0.35, top,
+                              x + body_w * 0.46, top + body_h * 0.14,
+                              x + body_w * 0.52, top + body_h * 0.36,
+                              x + body_w * 0.50, bottom - body_h * 0.15,
+                              x + body_w * 0.39, bottom,
+                              x - body_w * 0.39, bottom,
+                              x - body_w * 0.50, bottom - body_h * 0.15,
+                              x - body_w * 0.52, top + body_h * 0.36,
+                              x - body_w * 0.46, top + body_h * 0.14,
+                              fill=body_colour, outline="#e4e9e7", width=max(1, scale), tags="piece")
+        # Rear glass and a narrow highlight make the cabin look like real glazing.
+        canvas.create_polygon(x - body_w * 0.31, top + body_h * 0.16,
+                              x + body_w * 0.31, top + body_h * 0.16,
+                              x + body_w * 0.35, top + body_h * 0.47,
+                              x + body_w * 0.27, top + body_h * 0.53,
+                              x - body_w * 0.27, top + body_h * 0.53,
+                              x - body_w * 0.35, top + body_h * 0.47,
+                              fill=glass_colour, outline="#a9c1ca", width=max(1, scale), tags="piece")
+        canvas.create_line(x - body_w * 0.23, top + body_h * 0.22,
+                           x + body_w * 0.22, top + body_h * 0.22,
+                           fill="#d8e7e8", width=max(1, scale), tags="piece")
+
+        # Tail lamps, license plate and metallic bumper give a clear rear view.
+        for side in (-1, 1):
+            lamp_x = x + side * body_w * 0.39
+            canvas.create_polygon(lamp_x - 4 * scale, top + body_h * 0.54,
+                                  lamp_x + 4 * scale, top + body_h * 0.54,
+                                  lamp_x + 5 * scale, top + body_h * 0.75,
+                                  lamp_x - 5 * scale, top + body_h * 0.75,
+                                  fill=lamp_colour, outline="#ffd1b6", width=max(1, scale), tags="piece")
+            canvas.create_line(lamp_x - 2 * scale, top + body_h * 0.59,
+                               lamp_x + 2 * scale, top + body_h * 0.59,
+                               fill="#ffb06f", width=max(1, scale), tags="piece")
+        canvas.create_rectangle(x - body_w * 0.13, top + body_h * 0.68,
+                                x + body_w * 0.13, top + body_h * 0.80,
+                                fill="#f5e5b4", outline="#65717a", width=max(1, scale), tags="piece")
+        canvas.create_line(x - body_w * 0.38, bottom - body_h * 0.09,
+                           x + body_w * 0.38, bottom - body_h * 0.09,
+                           fill=trim_colour, width=max(1, 2 * scale), tags="piece")
+        if vehicle_kind == 1:
+            canvas.create_rectangle(x - 7 * scale, top - 5 * scale,
+                                    x + 7 * scale, top + 2 * scale,
+                                    fill="#fff0b1", outline="#a87627", width=max(1, scale), tags="piece")
+        elif vehicle_kind == 3:
+            canvas.create_line(x, top + body_h * 0.17, x, top + body_h * 0.48,
+                               fill=trim_colour, width=max(1, scale), tags="piece")
+    # Each hazard has its own silhouette and colour for quick recognition.
+    for lane, row, kind in hazards:
+        x, y = lane_x(lane, row), road_y(row)
+        depth = max(0.0, min(1.0, (y - HORIZON) / (PLAYER_Y - HORIZON)))
+        scale = 0.35 + depth * 1.1
+        if kind == "cone":
+            canvas.create_oval(x - 12 * scale, y + 7 * scale, x + 12 * scale, y + 13 * scale,
+                               fill="#17202a", outline="", tags="piece")
+            canvas.create_polygon(x, y - 13 * scale, x + 10 * scale, y + 10 * scale,
+                                  x - 10 * scale, y + 10 * scale,
+                                  fill="#f0783d", outline="#ffd3a0", width=max(1, scale), tags="piece")
+            canvas.create_line(x - 5 * scale, y + 1 * scale, x + 5 * scale, y + 1 * scale,
+                               fill="#fff0d3", width=max(1, 3 * scale), tags="piece")
+        elif kind == "oil":
+            canvas.create_oval(x - 21 * scale, y - 6 * scale,
+                               x + 21 * scale, y + 8 * scale,
+                               fill="#20263b", outline="#9c77bb", width=max(1, scale), tags="piece")
+            canvas.create_arc(x - 15 * scale, y - 4 * scale,
+                              x + 5 * scale, y + 5 * scale, start=10, extent=150,
+                              style=tk.ARC, outline="#d5b8e8", width=max(1, scale), tags="piece")
+    for lane, row in coins:
+        x, y = lane_x(lane, row), road_y(row)
+        depth = max(0.0, min(1.0, (y - HORIZON) / (PLAYER_Y - HORIZON)))
+        radius = 4 + depth * 8
+        canvas.create_oval(x - radius - 3, y - radius - 3, x + radius + 3, y + radius + 3,
+                           outline="#ffdb73", width=2, tags="piece")
+        canvas.create_oval(x - radius, y - radius, x + radius, y + radius,
+                           fill="#f4b942", outline="#fff0b7", width=2, tags="piece")
+        canvas.create_text(x, y, text="¢", fill="#74471f",
+                           font=("Segoe UI", max(7, round(9 + depth * 8)), "bold"), tags="piece")
+
+    # Each player gets a separate motorcycle and may be knocked out independently.
+    def draw_motorcycle(lane, accent, body_colour, lateral_offset=0):
+        bike_x = round(WIDTH / 2 + ((lane + 0.5) / LANES - 0.5) * 2 * road_half_width(HEIGHT - 5) + lateral_offset)
+        bike_y = HEIGHT - 34
+        canvas.create_line(bike_x - 118, bike_y - 6, bike_x - 44, bike_y - 30,
+                           fill="#151d27", width=11, capstyle=tk.ROUND, tags="piece")
+        canvas.create_line(bike_x + 118, bike_y - 6, bike_x + 44, bike_y - 30,
+                           fill="#151d27", width=11, capstyle=tk.ROUND, tags="piece")
+        for side in (-1, 1):
+            mx = bike_x + side * 126
+            canvas.create_line(mx, bike_y - 7, bike_x + side * 94, bike_y - 28,
+                               fill="#afb9c0", width=3, tags="piece")
+            canvas.create_oval(mx - 15, bike_y - 22, mx + 15, bike_y - 7,
+                               fill="#1d2d3b", outline="#a5b5bd", width=2, tags="piece")
+            canvas.create_line(bike_x + side * 42, bike_y - 27,
+                               bike_x + side * 68, bike_y - 35,
+                               fill="#b9c3c9", width=5, tags="piece")
+        canvas.create_polygon(bike_x - 45, bike_y - 31, bike_x - 67, bike_y - 7,
+                              bike_x - 58, bike_y + 25, bike_x - 35, bike_y + 36,
+                              bike_x + 35, bike_y + 36, bike_x + 58, bike_y + 25,
+                              bike_x + 67, bike_y - 7, bike_x + 45, bike_y - 31,
+                              fill=body_colour, outline="#ffffff", width=2, tags="piece")
+        canvas.create_polygon(bike_x - 41, bike_y - 30, bike_x - 29, bike_y - 62,
+                              bike_x + 29, bike_y - 62, bike_x + 41, bike_y - 30,
+                              fill="#183346", outline=accent, width=3, tags="piece")
+        canvas.create_line(bike_x, bike_y - 27, bike_x, bike_y + 25,
+                           fill=accent, width=6, tags="piece")
+        canvas.create_oval(bike_x - 26, bike_y - 5, bike_x + 26, bike_y + 18,
+                           fill="#f9e5ae", outline="#fff8df", width=2, tags="piece")
+        canvas.create_oval(bike_x - 11, bike_y - 2, bike_x + 11, bike_y + 12,
+                           fill="#fff6d7", outline="", tags="piece")
+        canvas.create_oval(bike_x - 24, bike_y - 52, bike_x + 24, bike_y - 17,
+                           fill="#0e1925", outline="#647885", width=2, tags="piece")
+        canvas.create_text(bike_x, bike_y - 35,
+                           text=f"{70 + (level - 1) * 8 + (25 if nitro_active else 0)}",
+                           fill="#8ee6e2", font=("Consolas", 12, "bold"), tags="piece")
+
+    player_lanes = [player_lane, player2_lane]
+    player_accents = ("#e34a52", "#f3d8d8")
+    player_bike_colours = ("#f2f2ec", "#c93343")
+    sharing_lane = player_count == 2 and player_lane == player2_lane
+    player_offsets = (-62, 62) if sharing_lane else (0, 0)
+    for player_index in range(player_count):
+        if lives[player_index] > 0:
+            draw_motorcycle(player_lanes[player_index], player_accents[player_index],
+                            player_bike_colours[player_index], player_offsets[player_index])
+    # Racing HUD keeps score and speed clear while both riders share the road.
+    canvas.create_rectangle(16, 14, 466, 83, fill="#101d2b", outline="#d8b56f", width=2, tags="piece")
+    canvas.create_text(31, 24, anchor="nw", text=f"SCORE  {score:04d}     BEST  {high_score:04d}",
+                       fill="#f5eee1", font=("Consolas", 15, "bold"), tags="piece")
+    canvas.create_text(31, 52, anchor="nw", text=f"LEVEL  {level}",
+                       fill="#f0c95f", font=("Consolas", 12, "bold"), tags="piece")
+    canvas.create_text(125, 52, anchor="nw", text="P1",
+                       fill="#f5eee1", font=("Consolas", 12, "bold"), tags="piece")
+    canvas.create_text(151, 52, anchor="nw", text="♥ " * lives[0],
+                       fill="#ff4058", font=("Segoe UI Symbol", 12, "bold"), tags="piece")
+    if player_count == 2:
+        canvas.create_text(279, 52, anchor="nw", text="P2",
+                           fill="#f5eee1", font=("Consolas", 12, "bold"), tags="piece")
+        canvas.create_text(305, 52, anchor="nw", text="♥ " * lives[1],
+                           fill="#ff4058", font=("Segoe UI Symbol", 12, "bold"), tags="piece")
+    canvas.create_rectangle(WIDTH - 212, 14, WIDTH - 16, 83,
+                            fill="#101d2b", outline="#7fc6d1", width=2, tags="piece")
+    speed_display = 70 + (level - 1) * 8 + (25 if nitro_active else 0)
+    canvas.create_text(WIDTH - 198, 23, anchor="nw", text=f"{speed_display} km/h",
+                       fill="#79d5e3", font=("Consolas", 20, "bold"), tags="piece")
+    canvas.create_text(WIDTH - 198, 56, anchor="nw",
+                       text="NITRO READY" if not nitro_used else ("BOOST ACTIVE" if nitro_active else "BOOST USED"),
+                       fill="#f0c95f" if not nitro_used else "#f09877",
+                       font=("Segoe UI", 10, "bold"), tags="piece")
+    # Sound status is inside the existing score panel, with no extra HUD box.
+    canvas.create_text(449, 30, anchor="e",
+                       text="SOUND ON" if music_enabled else "SOUND OFF",
+                       fill="#d9e1e5", font=("Segoe UI", 10, "bold"), tags="piece")
+    canvas.create_text(449, 55, anchor="e",
+                       text="M TO MUTE" if music_enabled else "M TO PLAY",
+                       fill="#91aab7", font=("Segoe UI", 9), tags="piece")
+    update_labels()
+
+    update_labels()
+
+def show_message(title, subtitle):
+    canvas.create_rectangle(10, HEIGHT // 2 - 55, WIDTH - 10, HEIGHT // 2 + 45,
+                            fill="#000000", outline="", stipple="gray50", tags="message")
+    canvas.create_text(WIDTH // 2, HEIGHT // 2 - 20, text=title, fill="white",
+                       font=("Segoe UI", 20, "bold"), tags="message")
+    canvas.create_text(WIDTH // 2, HEIGHT // 2 + 15, text=subtitle, fill="#bbbbbb",
+                       font=("Segoe UI", 10), tags="message")
+
+
+def show_leaderboard(title, subtitle, entries):
+    canvas.create_rectangle(22, HEIGHT // 2 - 150, WIDTH - 22, HEIGHT // 2 + 150,
+                            fill="#07131d", outline="#ffd166", width=2, tags="message")
+    canvas.create_text(WIDTH // 2, HEIGHT // 2 - 118, text=title, fill="#ffd166",
+                       font=("Segoe UI", 18, "bold"), tags="message")
+    canvas.create_text(WIDTH // 2, HEIGHT // 2 - 88, text=subtitle, fill="white",
+                       font=("Segoe UI", 9), tags="message")
+    canvas.create_text(WIDTH // 2, HEIGHT // 2 - 52, text="TOP 5 SCORES",
+                       fill="#76e4c2", font=("Segoe UI", 12, "bold"), tags="message")
+    if not entries:
+        canvas.create_text(WIDTH // 2, HEIGHT // 2, text="No scores yet",
+                           fill="#cbd5dd", font=("Consolas", 11), tags="message")
+    for place, (name, points) in enumerate(entries[:5], start=1):
+        canvas.create_text(WIDTH // 2, HEIGHT // 2 - 25 + place * 25,
+                           text=f"{place}. {name[:36]}   {points}",
+                           fill="#f4f7fb", font=("Consolas", 11), tags="message")
+    canvas.create_text(WIDTH // 2, HEIGHT // 2 + 126, text="Space = play again",
+                       fill="#9db5c7", font=("Segoe UI", 9), tags="message")
+
+
+def start_game(event=None):
+    global player_lane, player2_lane, cars, coins, hazards, score, level, lives, tick, menu_open, pause_menu_open
+    global running, paused, loop_id, invincible, nitro_active, nitro_used, nitro_timer_id
+    if loop_id is not None:
+        root.after_cancel(loop_id)
+    if nitro_timer_id is not None:
+        root.after_cancel(nitro_timer_id)
+    player_lane = LANES // 2 if player_count == 1 else 0
+    player2_lane = LANES - 1
+    cars = []
+    coins = []
+    hazards = []
+    score = 0
+    level = 1
+    lives = [START_LIVES, START_LIVES]
+    tick = 0
+    running = True
+    menu_open = False
+    pause_menu_open = False
+    paused = False
+    invincible = False
+    nitro_active = False
+    nitro_used = False
+    nitro_timer_id = None
+    draw()
+    start_music()
+    loop_id = root.after(game_tick_delay(), game_loop)
+
+
+def check_hits():
+    """Handle traffic and road hazards for one or two active players."""
+    global coins, cars
+    player_lanes = [player_lane, player2_lane]
+    for player_index in range(player_count):
+        if lives[player_index] <= 0:
+            continue
+        me = (player_lanes[player_index], PLAYER_ROW)
+        if me in coins:
+            coins.remove(me)
+            winsound.Beep(900, 60)
+            award_points(3)
+        if invincible:
+            continue
+        hit_hazard = next((hazard for hazard in hazards if hazard[:2] == me), None)
+        if hit_hazard is not None:
+            hazards.remove(hit_hazard)
+            if not lose_life(player_index):
+                return False
+            continue
+        if me in cars:
+            cars.remove(me)
+            if not lose_life(player_index):
+                return False
+    return True
+
+def game_loop():
+    """Move the traffic and hazards, award points, then draw the next frame."""
+    global cars, coins, hazards, score, level, tick, loop_id
+    tick += 1
+
+    moved = move_down(cars)
+    cars = on_road(moved)
+    award_points(len(moved) - len(cars))
+    coins = on_road(move_down(coins))
+    hazards = [(lane, row + 1, kind) for lane, row, kind in hazards if row + 1 < ROWS]
+
+    if tick % SPAWN_EVERY == 0:
+        new_cars = spawn_cars(cars_per_spawn(level))
+        cars.extend(new_cars)
+        if random.random() < 0.25:
+            free_lanes = [lane for lane in range(LANES) if (lane, 0) not in new_cars]
+            if free_lanes:
+                coins.append((random.choice(free_lanes), 0))
+
+    if tick % 15 == 0 and random.random() < 0.60:
+        spawn_road_hazard()
+
+    if not check_hits():
+        return
+
+    draw()
+    loop_id = root.after(game_tick_delay(), game_loop)
+
+def lose_life(player_index):
+    """Remove one life from the rider who was hit."""
+    global lives, invincible
+    lives[player_index] -= 1
+    winsound.Beep(190, 220)
+    canvas.configure(bg="#b71c1c")
+    root.after(120, lambda: canvas.configure(bg="#17263b"))
+    if all(lives[index] <= 0 for index in range(player_count)):
+        game_over()
+        return False
+    invincible = True
+    root.after(1500, lambda: set_invincible(False))
+    return True
+
+# Challenge: Safe after a crash
+def set_invincible(value):
+    global invincible
+    invincible = value
+    if running and not paused:
+        draw()
+
+
+def on_key(event):
+    """P1 uses A/D; in two-player mode P2 uses the arrow keys."""
+    global player_lane, player2_lane
+    if not running or paused:
+        return
+    key = event.keysym.lower()
+    if player_count == 2 and key in ("left", "right"):
+        player_index = 1
+        step = -1 if key == "left" else 1
+    elif key in ("left", "a", "right", "d"):
+        player_index = 0
+        step = -1 if key in ("left", "a") else 1
+    else:
+        return
+    if lives[player_index] <= 0:
+        return
+    if player_index == 0:
+        player_lane = clamp_lane(player_lane + step)
+    else:
+        player2_lane = clamp_lane(player2_lane + step)
+    if check_hits():
+        draw()
+
+def show_start_menu():
+    """Show clickable solo, two-player and start choices."""
+    global menu_open
+    menu_open = True
+    draw()
+    panel_top = HEIGHT // 2 - 105
+    canvas.create_rectangle(150, panel_top, WIDTH - 150, panel_top + 220,
+                            fill="#081522", outline="#e4bd68", width=2, tags="message")
+    canvas.create_text(WIDTH // 2, panel_top + 27, text="CHOOSE YOUR RIDE",
+                       fill="#f0c95f", font=("Segoe UI", 17, "bold"), tags="message")
+    solo_fill = "#254b58" if player_count == 1 else "#172738"
+    duo_fill = "#254b58" if player_count == 2 else "#172738"
+    canvas.create_rectangle(205, panel_top + 48, 430, panel_top + 100,
+                            fill=solo_fill, outline="#7fc6d1", width=2, tags="message")
+    canvas.create_text(317, panel_top + 74, text="SOLO RIDE",
+                       fill="white", font=("Segoe UI", 14, "bold"), tags="message")
+    canvas.create_rectangle(470, panel_top + 48, 695, panel_top + 100,
+                            fill=duo_fill, outline="#7fc6d1", width=2, tags="message")
+    canvas.create_text(582, panel_top + 74, text="TWO PLAYERS",
+                       fill="white", font=("Segoe UI", 14, "bold"), tags="message")
+    canvas.create_rectangle(350, panel_top + 115, 550, panel_top + 162,
+                            fill="#d8b45f", outline="#fff0b8", width=2, tags="message")
+    canvas.create_text(WIDTH // 2, panel_top + 139, text="START RIDE",
+                       fill="#172536", font=("Segoe UI", 13, "bold"), tags="message")
+    controls = "P1 A/D   •   P2 ←/→" if player_count == 2 else "MOVE WITH A/D OR ARROW KEYS"
+    canvas.create_text(WIDTH // 2, panel_top + 190, text=controls,
+                       fill="#c5d1d9", font=("Segoe UI", 9), tags="message")
+
+
+def show_pause_menu():
+    """Offer mode switching while preserving current score and lives."""
+    global pause_menu_open
+    pause_menu_open = True
+    draw()
+    panel_top = HEIGHT // 2 - 105
+    canvas.create_rectangle(150, panel_top, WIDTH - 150, panel_top + 220,
+                            fill="#081522", outline="#e4bd68", width=2, tags="message")
+    canvas.create_text(WIDTH // 2, panel_top + 28, text="PAUSED  •  POINTS STAY",
+                       fill="#f0c95f", font=("Segoe UI", 17, "bold"), tags="message")
+    solo_fill = "#254b58" if player_count == 1 else "#172738"
+    duo_fill = "#254b58" if player_count == 2 else "#172738"
+    canvas.create_rectangle(205, panel_top + 50, 430, panel_top + 105,
+                            fill=solo_fill, outline="#7fc6d1", width=2, tags="message")
+    canvas.create_text(317, panel_top + 77, text="SOLO MODE",
+                       fill="white", font=("Segoe UI", 13, "bold"), tags="message")
+    canvas.create_rectangle(470, panel_top + 50, 695, panel_top + 105,
+                            fill=duo_fill, outline="#7fc6d1", width=2, tags="message")
+    canvas.create_text(582, panel_top + 77, text="DUO MODE",
+                       fill="white", font=("Segoe UI", 13, "bold"), tags="message")
+    canvas.create_rectangle(350, panel_top + 122, 550, panel_top + 168,
+                            fill="#d8b45f", outline="#fff0b8", width=2, tags="message")
+    canvas.create_text(WIDTH // 2, panel_top + 145, text="RESUME RIDE",
+                       fill="#172536", font=("Segoe UI", 12, "bold"), tags="message")
+    canvas.create_text(WIDTH // 2, panel_top + 193,
+                       text="P1 A/D   •   P2 ←/→   •   SCORE AND LIVES ARE KEPT",
+                       fill="#c5d1d9", font=("Segoe UI", 9), tags="message")
+
+
+def on_menu_click(event):
+    """Handle clicks on the start menu and pause-menu mode choices."""
+    global player_count, player_lane, player2_lane
+    if menu_open:
+        panel_top = HEIGHT // 2 - 105
+        if 350 <= event.x <= 550 and panel_top + 115 <= event.y <= panel_top + 162:
+            start_game()
+            return
+        if panel_top + 48 <= event.y <= panel_top + 100:
+            if 205 <= event.x <= 430:
+                player_count = 1
+            elif 470 <= event.x <= 695:
+                player_count = 2
+            else:
+                return
+            player_lane = LANES // 2 if player_count == 1 else 0
+            player2_lane = LANES - 1
+            show_start_menu()
+            return
+
+    if paused and pause_menu_open:
+        panel_top = HEIGHT // 2 - 105
+        if 350 <= event.x <= 550 and panel_top + 122 <= event.y <= panel_top + 168:
+            toggle_pause()
+            return
+        if panel_top + 50 <= event.y <= panel_top + 105:
+            if 205 <= event.x <= 430:
+                player_count = 1
+            elif 470 <= event.x <= 695:
+                player_count = 2
+            else:
+                return
+            if player_count == 2 and player2_lane == player_lane:
+                player2_lane = LANES - 1 if player_lane != LANES - 1 else 0
+            show_pause_menu()
+
+def on_space(event=None):
+    """Start the currently selected solo or two-player game."""
+    if not running:
+        start_game()
+
+def choose_mode(event):
+    """Switch modes on the title screen or while the game is paused."""
+    global player_count, player_lane, player2_lane
+    if running and not paused:
+        return
+    key = event.keysym
+    if key not in ("1", "2"):
+        return
+    player_count = int(key)
+    if not running:
+        player_lane = LANES // 2 if player_count == 1 else 0
+        player2_lane = LANES - 1
+        show_start_menu()
+    else:
+        if player_count == 2 and player2_lane == player_lane:
+            player2_lane = LANES - 1 if player_lane != LANES - 1 else 0
+        show_pause_menu()
+
+def toggle_pause(event=None):
+    global paused, loop_id, pause_menu_open
+    if not running:
+        return
+    paused = not paused
+    if paused:
+        if loop_id is not None:
+            root.after_cancel(loop_id)
+            loop_id = None
+        stop_music()
+        show_pause_menu()
+    else:
+        pause_menu_open = False
+        canvas.delete("message")
+        start_music()
+        loop_id = root.after(game_tick_delay(), game_loop)
+
+def game_over():
+    global running, high_score, nitro_active, nitro_timer_id, menu_open
+    running = False
+    menu_open = False
+    nitro_active = False
+    stop_music()
+    if loop_id is not None:
+        root.after_cancel(loop_id)
+    if nitro_timer_id is not None:
+        root.after_cancel(nitro_timer_id)
+        nitro_timer_id = None
+
+    draw()
+    if score > high_score:
+        high_score = score
+        save_high_score(high_score)
+        title = "NEW HIGH SCORE!"
+    else:
+        title = "GAME OVER"
+
+    if player_count == 2:
+        player_one = simpledialog.askstring("Golden Mile Duo", "Player 1 name:", parent=root)
+        player_two = simpledialog.askstring("Golden Mile Duo", "Player 2 name:", parent=root)
+        player_one = (player_one or "Player 1").strip()[:16] or "Player 1"
+        player_two = (player_two or "Player 2").strip()[:16] or "Player 2"
+        leaderboard_name = f"{player_one} & {player_two}"
+    else:
+        player_one = simpledialog.askstring("Golden Mile", "Enter your name for the Top 5:", parent=root)
+        leaderboard_name = (player_one or "Player").strip()[:16] or "Player"
+    entries = load_leaderboard()
+    entries.append((leaderboard_name, score))
+    entries.sort(key=lambda entry: entry[1], reverse=True)
+    entries = entries[:5]
+    save_leaderboard(entries)
+    show_leaderboard(title, f"{leaderboard_name}, your score: {score}", entries)
+    update_labels()
+
+
+# ---------------- Build the window ----------------
+
+root = tk.Tk()
+root.title("Golden Mile")
+root.resizable(False, False)
+root.configure(bg="#101d2b")
+
+tk.Label(root, text="GOLDEN MILE", font=("Segoe UI", 22, "bold"),
+         fg="#f0c95f", bg="#101d2b").pack(pady=(9, 1))
+tk.Label(root, text="URBAN MOTORCYCLE RUN", font=("Segoe UI", 9, "bold"),
+         fg="#91aab7", bg="#101d2b").pack(pady=(0, 7))
+
+# HUD values are drawn directly over the scene; these hidden labels preserve
+# the existing score update calls used by the game logic.
+score_label = tk.Label(root, text="")
+lives_label = tk.Label(root, text="")
+canvas = tk.Canvas(root, width=WIDTH, height=HEIGHT, bg="#17263b", highlightthickness=0)
+canvas.pack(padx=12)
+tk.Label(root, text="SOLO: A/D OR ARROWS   •   2P: P1 A/D, P2 ARROWS   •   N BOOST   H HORN   P PAUSE   M SOUND",
+         font=("Segoe UI", 9, "bold"), fg="#91aab7", bg="#101d2b").pack(pady=8)
+
+root.bind("<Key>", on_key)
+root.bind("<Left>", on_key)
+root.bind("<Right>", on_key)
+canvas.bind("<Button-1>", on_menu_click)
+root.bind("<space>", on_space)
+root.bind("1", choose_mode)
+root.bind("2", choose_mode)
+root.bind("p", toggle_pause)
+root.bind("P", toggle_pause)
+root.bind("m", toggle_music)
+root.bind("M", toggle_music)
+root.bind("n", use_nitro)
+root.bind("N", use_nitro)
+root.bind("h", sound_horn)
+root.bind("H", sound_horn)
+
+show_start_menu()
+root.mainloop()
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
